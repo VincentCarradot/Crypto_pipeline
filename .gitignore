@@ -1,0 +1,36 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Airflow runtime data
+airflow/logs/*
+airflow/reports/*
+airflow/plugins/*
+!airflow/logs/.gitkeep
+!airflow/reports/.gitkeep
+!airflow/plugins/.gitkeep
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local databases and generated files
+*.db
+*.sqlite
+*.sqlite3
+*.log

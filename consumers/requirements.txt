@@ -1,2 +1,4 @@
 kafka-python==2.2.15
 psycopg2-binary==2.9.11
+prometheus-client==0.21.0
+redis==5.1.1

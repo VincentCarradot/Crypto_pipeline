@@ -1,0 +1,21 @@
+{
+  "annotations": {"list": []},
+  "editable": true,
+  "panels": [
+    {"type":"stat","title":"Dernière collecte (s)","id":1,"gridPos":{"h":4,"w":6,"x":0,"y":0},"targets":[{"expr":"time() - crypto_producer_last_success_unixtime","legendFormat":"âge"}]},
+    {"type":"stat","title":"Messages DLQ (1 h)","id":2,"gridPos":{"h":4,"w":6,"x":6,"y":0},"targets":[{"expr":"increase(crypto_consumer_dlq_messages_total[1h])"}]},
+    {"type":"stat","title":"Connexions PostgreSQL","id":3,"gridPos":{"h":4,"w":6,"x":12,"y":0},"targets":[{"expr":"sum(pg_stat_activity_count)"}]},
+    {"type":"stat","title":"Consumer lag","id":4,"gridPos":{"h":4,"w":6,"x":18,"y":0},"targets":[{"expr":"sum(kafka_consumergroup_lag{consumergroup=\"price-processor-v1\"})"}]},
+    {"type":"timeseries","title":"Messages par minute","id":5,"gridPos":{"h":8,"w":12,"x":0,"y":4},"targets":[{"expr":"rate(crypto_producer_messages_total[5m]) * 60","legendFormat":"produits"},{"expr":"rate(crypto_consumer_messages_total[5m]) * 60","legendFormat":"consommés"}]},
+    {"type":"timeseries","title":"Erreurs et latence","id":6,"gridPos":{"h":8,"w":12,"x":12,"y":4},"targets":[{"expr":"rate(crypto_producer_errors_total[5m])","legendFormat":"erreurs producer"},{"expr":"rate(crypto_consumer_errors_total[5m])","legendFormat":"erreurs consumer"},{"expr":"rate(crypto_consumer_processing_seconds_sum[5m]) / rate(crypto_consumer_processing_seconds_count[5m])","legendFormat":"latence consumer"}]},
+    {"type":"timeseries","title":"CPU containers","id":7,"gridPos":{"h":8,"w":12,"x":0,"y":12},"targets":[{"expr":"sum by (name) (rate(container_cpu_usage_seconds_total{name=~\"crypto-producer|price-processor|kafka|postgres\"}[5m]))","legendFormat":"{{name}}"}]},
+    {"type":"timeseries","title":"RAM containers","id":8,"gridPos":{"h":8,"w":12,"x":12,"y":12},"targets":[{"expr":"container_memory_working_set_bytes{name=~\"crypto-producer|price-processor|kafka|postgres\"}","legendFormat":"{{name}}"}]}
+  ],
+  "schemaVersion": 39,
+  "tags": ["crypto", "bloc4"],
+  "templating": {"list": []},
+  "time": {"from":"now-6h","to":"now"},
+  "title": "Crypto Data Platform",
+  "uid": "crypto-platform",
+  "version": 1
+}

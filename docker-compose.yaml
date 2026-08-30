@@ -9,6 +9,11 @@ services:
       - "2181:2181"
     networks:
       - crypto_network
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "echo ruok | nc localhost 2181 | grep imok"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
 
   kafka:
     image: confluentinc/cp-kafka:7.6.0
@@ -80,7 +85,10 @@ services:
       retries: 10
 
   airflow-init:
-    image: apache/airflow:2.9.3
+    build:
+      context: ./airflow
+      dockerfile: Dockerfile
+    image: cryptowatch/airflow:2.9.3
     container_name: airflow-init
     depends_on:
       postgres:
@@ -114,7 +122,7 @@ services:
     build:
       context: ./airflow
       dockerfile: Dockerfile
-    image: apache/airflow:2.9.3
+    image: cryptowatch/airflow:2.9.3
     container_name: airflow-webserver
     depends_on:
       postgres:
@@ -130,6 +138,10 @@ services:
       AIRFLOW__WEBSERVER__WEB_SERVER_PORT: "8080"
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW_CONN_POSTGRES_DEFAULT: postgresql://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres:5432/${POSTGRES_DB:-cryptowatch_db}
+      AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077
+      POSTGRES_USER: ${POSTGRES_USER:-airflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
+      POSTGRES_DB: ${POSTGRES_DB:-cryptowatch_db}
       RATELIMIT_STORAGE_URI: redis://redis:6379/0
       RATELIMIT_STORAGE_URL: redis://redis:6379/0
     command: webserver
@@ -142,6 +154,7 @@ services:
       - ./airflow/reports:/opt/airflow/reports
       - airflow_logs:/opt/airflow/logs
       - airflow_plugins:/opt/airflow/plugins
+      - ./spark/jobs:/opt/spark/jobs:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
       interval: 15s
@@ -152,7 +165,7 @@ services:
     build:
       context: ./airflow
       dockerfile: Dockerfile
-    image: apache/airflow:2.9.3
+    image: cryptowatch/airflow:2.9.3
     container_name: airflow-scheduler
     depends_on:
       postgres:
@@ -167,6 +180,10 @@ services:
       AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-please_set_a_real_fernet_key}
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW_CONN_POSTGRES_DEFAULT: postgresql://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres:5432/${POSTGRES_DB:-cryptowatch_db}
+      AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077
+      POSTGRES_USER: ${POSTGRES_USER:-airflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
+      POSTGRES_DB: ${POSTGRES_DB:-cryptowatch_db}
       RATELIMIT_STORAGE_URI: redis://redis:6379/0
       RATELIMIT_STORAGE_URL: redis://redis:6379/0
     command: scheduler
@@ -177,6 +194,12 @@ services:
       - ./airflow/reports:/opt/airflow/reports
       - airflow_logs:/opt/airflow/logs
       - airflow_plugins:/opt/airflow/plugins
+      - ./spark/jobs:/opt/spark/jobs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname $${HOSTNAME}"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
 
   crypto-producer:
     build:
@@ -196,6 +219,9 @@ services:
       POLL_INTERVAL_SEC: ${POLL_INTERVAL_SEC:-60}
       FILTER_IDS: ${FILTER_IDS:-monero,aave,solana,okb}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      METRICS_PORT: 8000
+    expose:
+      - "8000"
     networks:
       - crypto_network
 
@@ -217,14 +243,124 @@ services:
       BATCH_SIZE: ${BATCH_SIZE:-50}
       BATCH_INTERVAL_SEC: ${BATCH_INTERVAL_SEC:-10}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      REDIS_HOST: redis
+      METRICS_PORT: 8001
     depends_on:
       kafka:
         condition: service_healthy
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - crypto_network
+    expose:
+      - "8001"
+
+  spark-master:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    image: cryptowatch/spark:3.5.1
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master"]
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+    ports:
+      - "8082:8080"
+    networks:
+      - crypto_network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080 >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  spark-worker:
+    build:
+      context: .
+      dockerfile: spark/Dockerfile
+    image: cryptowatch/spark:3.5.1
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-1g}
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    networks:
+      - crypto_network
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.8.0
+    command: ["--kafka.server=kafka:29092"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - crypto_network
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres:5432/${POSTGRES_DB:-cryptowatch_db}?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - crypto_network
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+    networks:
+      - crypto_network
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=15d"]
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - crypto_network
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - crypto_network
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
 
 volumes:
   pg_data:
@@ -232,6 +368,8 @@ volumes:
   airflow_logs:
   airflow_plugins:
   airflow_reports:
+  prometheus_data:
+  grafana_data:
 
 networks:
   crypto_network:

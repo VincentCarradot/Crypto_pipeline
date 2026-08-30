@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 
-import os
-import time
+import argparse
 import json
 import logging
-import argparse
+import os
+import time
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 
 import requests
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
 
@@ -28,9 +30,14 @@ DEFAULT_FILTER_IDS = ["monero", "aave", "solana", "okb"]
 # ----------------------------
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s %(message)s",
+    format="%(asctime)s | producer | %(levelname)s | %(message)s",
 )
 logger = logging.getLogger("coingecko_kafka_collector")
+
+MESSAGES = Counter("crypto_producer_messages_total", "Messages Kafka produits")
+ERRORS = Counter("crypto_producer_errors_total", "Erreurs de collecte ou publication")
+API_LATENCY = Histogram("crypto_producer_api_latency_seconds", "Latence CoinGecko")
+LAST_SUCCESS = Gauge("crypto_producer_last_success_unixtime", "Dernière collecte réussie")
 
 # ----------------------------
 # Utils
@@ -82,6 +89,7 @@ def on_send_success(meta):
     logger.debug("Kafka ok: %s [%s] @ %s", meta.topic, meta.partition, meta.offset)
 
 def on_send_error(excp: KafkaError):
+    ERRORS.inc()
     logger.warning("Kafka send error: %s", repr(excp))
 
 # ----------------------------
@@ -168,7 +176,8 @@ def publish_loop(bootstrap: str, topic: str, interval_sec: float,
         while True:
             start = time.perf_counter()
             try:
-                markets = fetch_top50_markets(session)
+                with API_LATENCY.time():
+                    markets = fetch_top50_markets(session)
                 messages = build_messages(markets, filter_ids=filter_ids)
 
                 for msg in messages:
@@ -177,10 +186,13 @@ def publish_loop(bootstrap: str, topic: str, interval_sec: float,
                     f.add_callback(on_send_success)
                     f.add_errback(on_send_error)
                 producer.flush(timeout=10)
+                MESSAGES.inc(len(messages))
+                LAST_SUCCESS.set_to_current_time()
 
                 logger.info("Kafka=%d messages publiés.", len(messages))
 
             except Exception as e:
+                ERRORS.inc()
                 logger.warning("Erreur cycle collecte/production: %s", e)
 
             elapsed = time.perf_counter() - start
@@ -218,6 +230,7 @@ def normalize_ids(ids_csv: str) -> List[str]:
 
 if __name__ == "__main__":
     args = parse_args()
+    start_http_server(int(os.getenv("METRICS_PORT", "8000")))
 
     filter_ids = normalize_ids(args.ids)
     if args.interval < 10:

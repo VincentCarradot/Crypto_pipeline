@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop, "feature/**", "fix/**"]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: airflow
+          POSTGRES_PASSWORD: airflow
+          POSTGRES_DB: cryptowatch_db
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U airflow -d cryptowatch_db"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://airflow:airflow@localhost:5432/cryptowatch_db
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - name: Syntaxe
+        run: python -m compileall -q producers consumers spark/jobs tests
+      - name: Lint
+        run: ruff check producers consumers spark/jobs tests
+      - name: Tests unitaires
+        run: pytest -m "not integration" --cov=producers --cov=consumers --cov-report=term-missing
+      - name: Test d’intégration PostgreSQL
+        run: |
+          psql "$TEST_DATABASE_URL" -f sql/init.sql
+          RUN_INTEGRATION_TESTS=1 pytest -m integration
+      - name: Validation Compose
+        run: cp .env.example .env && docker compose config --quiet
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: quality
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build des services applicatifs
+        run: docker compose build crypto-producer price-processor spark-master airflow-webserver

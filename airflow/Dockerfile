@@ -4,19 +4,12 @@ USER root
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        build-essential \
-        libpq-dev \
-        python3-dev \
-        libatlas-base-dev \
-        gfortran \
-        pkg-config \
-        libfreetype6-dev \
-        libpng-dev \
-        libffi-dev \
-        libopenblas-dev && \
+        openjdk-17-jre-headless && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 USER airflow
+
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 
 COPY requirements.txt /requirements.txt
 RUN pip install --no-cache-dir -r /requirements.txt

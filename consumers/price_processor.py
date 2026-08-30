@@ -1,105 +1,106 @@
 #!/usr/bin/env python3
-"""
-Consommateur Kafka pour le traitement des données crypto
-Fonctionnalités :
-- Validation des messages
-- Enrichissement (volatilité, high_volatility flag)
-- Détection d'alertes
-- Insertion batch en base de données (idempotence)
-- Gestion du Dead Letter Queue
-- Nettoyage des valeurs numériques pour respecter les types DECIMAL/BIGINT du TD
-"""
+"""Consumer Kafka idempotent : validation, enrichissement, alertes, PostgreSQL et DLQ."""
 
 import json
 import logging
 import os
 import time
+from datetime import datetime, timezone
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 
 import psycopg2
+import redis
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
 from psycopg2.extras import execute_batch
-from datetime import datetime, timezone
+
 from kafka import KafkaConsumer, KafkaProducer
 from kafka.errors import NoBrokersAvailable
-from decimal import Decimal, ROUND_DOWN, InvalidOperation
 
-# Configuration logging
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format='%(asctime)s - [%(levelname)s] - %(message)s'
-)
-logger = logging.getLogger(__name__)
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s | consumer | %(levelname)s | %(message)s")
+logger = logging.getLogger("price_processor")
 
-# Configuration Kafka
 KAFKA_BROKER = os.getenv("KAFKA_BOOTSTRAP", "kafka:29092")
 TOPIC_INPUT = os.getenv("TOPIC_IN", "crypto-prices")
 TOPIC_ALERTS = os.getenv("TOPIC_ALERTS", "crypto-alerts")
 TOPIC_DLQ = os.getenv("TOPIC_DLQ", "dead-letter-queue")
-CONSUMER_GROUP = os.getenv("GROUP_ID", "crypto-consumer-group")
-
-# Configuration PostgreSQL
-DB_CONFIG = {
-    "host": os.getenv("PG_HOST", "postgres"),
-    "port": int(os.getenv("PG_PORT", "5432")),
-    "dbname": os.getenv("PG_DB", "cryptowatch_db"),
-    "user": os.getenv("PG_USER", "airflow"),
-    "password": os.getenv("PG_PASSWORD", "airflow"),
-}
-
-# Configuration du traitement par batch
+CONSUMER_GROUP = os.getenv("GROUP_ID", "price-processor-v1")
 BATCH_SIZE = int(os.getenv("BATCH_SIZE", "50"))
 BATCH_TIMEOUT = int(os.getenv("BATCH_INTERVAL_SEC", "10"))
-
-# Seuils d'alertes
+DB_CONFIG = {
+    "host": os.getenv("PG_HOST", "postgres"), "port": int(os.getenv("PG_PORT", "5432")),
+    "dbname": os.getenv("PG_DB", "cryptowatch_db"), "user": os.getenv("PG_USER", "airflow"),
+    "password": os.getenv("PG_PASSWORD", "airflow"),
+}
 ALERT_THRESHOLDS = {
-    "bitcoin_price": 50000,  # USD
-    "high_volatility": 10,   # %
-    "extreme_drop": 15,      # %
-    "high_volume": 50_000_000_000  # USD
+    "bitcoin_price": float(os.getenv("BITCOIN_PRICE_THRESHOLD", "50000")),
+    "high_volatility": float(os.getenv("VOLATILITY_THRESHOLD", "10")),
+    "extreme_drop": float(os.getenv("EXTREME_DROP_THRESHOLD", "15")),
+    "high_volume": float(os.getenv("HIGH_VOLUME_THRESHOLD", "50000000000")),
 }
 
-# -------------------
-# Fonctions utilitaires
-# -------------------
+CONSUMED = Counter("crypto_consumer_messages_total", "Messages Kafka reçus")
+ERRORS = Counter("crypto_consumer_errors_total", "Erreurs de traitement")
+DLQ_MESSAGES = Counter("crypto_consumer_dlq_messages_total", "Messages envoyés en DLQ")
+PROCESSING_TIME = Histogram("crypto_consumer_processing_seconds", "Durée de traitement")
+LAST_SUCCESS = Gauge("crypto_consumer_last_success_unixtime", "Dernière insertion réussie")
+
+
 def sanitize_numeric(value, max_digits=18, decimal_places=8):
-    """
-    Convertit une valeur en Decimal arrondi pour respecter DECIMAL/NUMERIC du TD.
-    Tronque (ROUND_DOWN) et borne si trop grand.
-    """
+    """Convertit une valeur en Decimal compatible avec le NUMERIC SQL ciblé."""
     try:
-        d = Decimal(str(value))
-        q = Decimal(f"1.{'0'*decimal_places}")
-        d = d.quantize(q, rounding=ROUND_DOWN)
-        # contrôle du nombre de chiffres avant la virgule
-        if d.as_tuple().exponent < 0:
-            int_digits = len(d.as_tuple().digits) + d.as_tuple().exponent
-        else:
-            int_digits = len(d.as_tuple().digits)
-        if int_digits > (max_digits - decimal_places):
+        number = Decimal(str(value))
+        if not number.is_finite():
             return Decimal(0)
-        return d
-    except Exception:
+        number = number.quantize(Decimal(f"1.{'0' * decimal_places}"), rounding=ROUND_DOWN)
+        integer_digits = max(1, number.adjusted() + 1) if number else 1
+        return number if integer_digits <= max_digits - decimal_places else Decimal(0)
+    except (InvalidOperation, TypeError, ValueError):
         return Decimal(0)
 
+
 def safe_int(value):
-    """Convertit proprement en BIGINT en tronquant vers 0 et en bornant la plage signée."""
     try:
-        d = Decimal(str(value)).to_integral_value(rounding=ROUND_DOWN)
-        if d > Decimal(9223372036854775807):
-            return 9223372036854775807
-        if d < Decimal(-9223372036854775808):
-            return -9223372036854775808
-        return int(d)
+        number = Decimal(str(value)).to_integral_value(rounding=ROUND_DOWN)
+        return int(max(Decimal(-9223372036854775808), min(number, Decimal(9223372036854775807))))
     except (InvalidOperation, TypeError, ValueError):
         return 0
 
-def parse_ts(ts: str) -> datetime:
-    """ISO8601 (avec/ sans Z) -> datetime aware (UTC)."""
-    if not ts:
-        return datetime.now(timezone.utc)
+
+def parse_ts(value, fallback_now=True):
+    if not value:
+        if fallback_now:
+            return datetime.now(timezone.utc)
+        raise ValueError("timestamp absent")
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except Exception:
-        return datetime.now(timezone.utc)
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError) as exc:
+        if fallback_now:
+            return datetime.now(timezone.utc)
+        raise ValueError(f"timestamp ISO-8601 invalide: {value}") from exc
+
+
+def validate_message(data):
+    if not isinstance(data, dict):
+        return False, "structure JSON invalide"
+    for field in ("crypto_id", "price_usd", "timestamp"):
+        if data.get(field) in (None, ""):
+            return False, f"champ manquant: {field}"
+    try:
+        if float(data["price_usd"]) <= 0:
+            return False, "price_usd doit être strictement positif"
+        if data.get("volume_24h") is not None and float(data["volume_24h"]) < 0:
+            return False, "volume_24h doit être positif ou nul"
+    except (TypeError, ValueError):
+        return False, "valeur numérique invalide"
+    try:
+        parse_ts(data["timestamp"], fallback_now=False)
+    except ValueError as exc:
+        return False, str(exc)
+    return True, None
+
 
 class CryptoProcessor:
     def __init__(self):
@@ -107,320 +108,137 @@ class CryptoProcessor:
         self.producer = None
         self.db_conn = None
         self.batch = []
-        self.last_batch_time = time.time()
-        self.previous_prices = {}  # Pour calculer la volatilité
+        self.last_batch_time = time.monotonic()
+        self.previous_prices = {}
+        self.redis = redis.Redis(host=os.getenv("REDIS_HOST", "redis"), port=int(os.getenv("REDIS_PORT", "6379")), socket_connect_timeout=2, decode_responses=True)
 
-    # -------------------
-    # Kafka
-    # -------------------
-    def init_kafka_consumer(self):
-        """Initialise le consumer Kafka avec retry"""
+    def init_kafka(self):
+        delay = 2
         while True:
             try:
-                self.consumer = KafkaConsumer(
-                    TOPIC_INPUT,
-                    bootstrap_servers=[KAFKA_BROKER],
-                    value_deserializer=lambda x: json.loads(x.decode('utf-8')),
-                    auto_offset_reset='earliest',
-                    enable_auto_commit=False,          # on committra après flush DB
-                    group_id=CONSUMER_GROUP,
-                    max_poll_records=BATCH_SIZE
-                )
-                logger.info("✅ Kafka Consumer connecté")
+                self.consumer = KafkaConsumer(TOPIC_INPUT, bootstrap_servers=[KAFKA_BROKER], auto_offset_reset="earliest", enable_auto_commit=False, group_id=CONSUMER_GROUP, max_poll_records=BATCH_SIZE)
+                self.producer = KafkaProducer(bootstrap_servers=[KAFKA_BROKER], acks="all", retries=5, key_serializer=lambda value: value.encode() if isinstance(value, str) else value, value_serializer=lambda value: json.dumps(value, ensure_ascii=False).encode("utf-8"))
+                logger.info("kafka_connected | broker=%s", KAFKA_BROKER)
                 return
-            except NoBrokersAvailable:
-                logger.warning("⏳ Kafka non disponible, retry dans 5s...")
-                time.sleep(5)
+            except NoBrokersAvailable as exc:
+                logger.warning("kafka_retry | delay=%ss | %s", delay, exc)
+                time.sleep(delay)
+                delay = min(delay * 2, 30)
 
-    def init_kafka_producer(self):
-        """Initialise le producer Kafka pour les alertes et la DLQ"""
-        while True:
-            try:
-                self.producer = KafkaProducer(
-                    bootstrap_servers=[KAFKA_BROKER],
-                    value_serializer=lambda v: json.dumps(v).encode('utf-8')
-                )
-                logger.info("✅ Kafka Producer connecté")
-                return
-            except NoBrokersAvailable:
-                logger.warning("⏳ Producer Kafka non disponible, retry dans 5s...")
-                time.sleep(5)
-
-    # -------------------
-    # PostgreSQL
-    # -------------------
     def init_database(self):
-        """Connexion PostgreSQL avec retry"""
+        delay = 2
         while True:
             try:
-                self.db_conn = psycopg2.connect(**DB_CONFIG)
-                logger.info("✅ Connexion PostgreSQL réussie")
-                self.create_tables()
+                self.db_conn = psycopg2.connect(connect_timeout=10, **DB_CONFIG)
+                logger.info("postgres_connected | host=%s", DB_CONFIG["host"])
                 return
-            except Exception as e:
-                logger.error(f"❌ Erreur connexion PostgreSQL : {e}")
-                time.sleep(5)
-
-    def create_tables(self):
-        """Vérifie que les tables existent (créées par init.sql)"""
-        try:
-            with self.db_conn.cursor() as cur:
-                cur.execute("""
-                    SELECT EXISTS (
-                        SELECT FROM information_schema.tables
-                        WHERE table_name = 'crypto_prices'
-                    );
-                """)
-                exists = cur.fetchone()[0]
-                if exists:
-                    logger.info("🗄️  Tables vérifiées (créées par init.sql)")
-                else:
-                    logger.error("❌ Table crypto_prices n'existe pas - init.sql non exécuté ?")
-        except Exception as e:
-            logger.error(f"❌ Erreur lors de la vérification des tables : {e}")
-
-    # -------------------
-    # Validation / Enrichissement
-    # -------------------
-    def validate_message(self, data):
-        required_fields = ["crypto_id", "price_usd", "timestamp"]
-        if not isinstance(data, dict):
-            return False, "Structure JSON invalide"
-        for field in required_fields:
-            if field not in data:
-                return False, f"Champ manquant: {field}"
-        try:
-            price = float(data["price_usd"])
-            if price <= 0:
-                return False, f"Prix invalide: {price}"
-        except (ValueError, TypeError):
-            return False, f"Prix non numérique: {data['price_usd']}"
-        # timestamp parseable ?
-        _ = parse_ts(data.get("timestamp"))
-        return True, None
+            except psycopg2.Error as exc:
+                logger.error("postgres_retry | delay=%ss | %s", delay, exc)
+                time.sleep(delay)
+                delay = min(delay * 2, 30)
 
     def enrich_data(self, data):
-        crypto_id = data["crypto_id"]
-        current_price = float(data["price_usd"])
-        data["processing_timestamp"] = datetime.now(timezone.utc).isoformat()
-
-        prev = self.previous_prices.get(crypto_id)
-        if prev is not None and prev > 0:
-            volatility = abs((current_price - prev) / prev * 100)
-            data["volatility"] = round(volatility, 2)
-            data["high_volatility"] = volatility > ALERT_THRESHOLDS["high_volatility"]
-        else:
-            data["volatility"] = None
-            data["high_volatility"] = False
-
-        self.previous_prices[crypto_id] = current_price
+        data = dict(data)
+        crypto_id, price = data["crypto_id"], float(data["price_usd"])
+        previous = self.previous_prices.get(crypto_id)
+        if previous is None:
+            try:
+                cached = self.redis.get(f"last_price:{crypto_id}")
+                previous = float(cached) if cached is not None else None
+            except redis.RedisError as exc:
+                logger.warning("redis_unavailable | %s", exc)
+        volatility = abs((price - previous) / previous * 100) if previous and previous > 0 else None
+        data.update({"processing_timestamp": datetime.now(timezone.utc).isoformat(), "volatility": round(volatility, 2) if volatility is not None else None, "high_volatility": volatility is not None and volatility > ALERT_THRESHOLDS["high_volatility"]})
+        self.previous_prices[crypto_id] = price
+        try:
+            self.redis.setex(f"last_price:{crypto_id}", 86400, price)
+        except redis.RedisError:
+            pass
         return data
 
     def detect_alerts(self, data):
         alerts = []
-        crypto_id = data["crypto_id"]
-        price = float(data["price_usd"])
-
-        if crypto_id == "bitcoin" and price > ALERT_THRESHOLDS["bitcoin_price"]:
-            alerts.append({
-                "crypto_id": crypto_id,
-                "alert_type": "price_threshold",
-                "threshold_value": ALERT_THRESHOLDS["bitcoin_price"],
-                "current_value": price,
-                "message": f"🚨 Bitcoin a franchi {ALERT_THRESHOLDS['bitcoin_price']} USD (prix actuel: {price} USD)",
-                "triggered_at": datetime.now(timezone.utc).isoformat()
-            })
-
-        price_change_24h = data.get("price_change_24h")
-        if price_change_24h is not None:
-            try:
-                if float(price_change_24h) < -ALERT_THRESHOLDS["extreme_drop"]:
-                    alerts.append({
-                        "crypto_id": crypto_id,
-                        "alert_type": "extreme_drop",
-                        "threshold_value": -ALERT_THRESHOLDS["extreme_drop"],
-                        "current_value": float(price_change_24h),
-                        "message": f"⚠️ {crypto_id} a perdu {abs(float(price_change_24h)):.2f}% en 24h",
-                        "triggered_at": datetime.now(timezone.utc).isoformat()
-                    })
-            except Exception:
-                pass
-
-        volume_24h = data.get("volume_24h")
-        if volume_24h is not None:
-            try:
-                if float(volume_24h) > ALERT_THRESHOLDS["high_volume"]:
-                    alerts.append({
-                        "crypto_id": crypto_id,
-                        "alert_type": "high_volume",
-                        "threshold_value": ALERT_THRESHOLDS["high_volume"],
-                        "current_value": float(volume_24h),
-                        "message": f"📊 Volume exceptionnellement élevé pour {crypto_id} : {float(volume_24h):,.0f} USD",
-                        "triggered_at": datetime.now(timezone.utc).isoformat()
-                    })
-            except Exception:
-                pass
-
-        if data.get("high_volatility"):
-            alerts.append({
-                "crypto_id": crypto_id,
-                "alert_type": "high_volatility",
-                "threshold_value": ALERT_THRESHOLDS["high_volatility"],
-                "current_value": data.get("volatility"),
-                "message": f"🔥 Forte volatilité détectée pour {crypto_id} : {data.get('volatility'):.2f}%",
-                "triggered_at": datetime.now(timezone.utc).isoformat()
-            })
-
+        crypto_id, price = data["crypto_id"], float(data["price_usd"])
+        candidates = [
+            (crypto_id == "bitcoin" and price > ALERT_THRESHOLDS["bitcoin_price"], "price_threshold", ALERT_THRESHOLDS["bitcoin_price"], price),
+            (data.get("price_change_24h") is not None and float(data.get("price_change_24h", 0)) < -ALERT_THRESHOLDS["extreme_drop"], "extreme_drop", -ALERT_THRESHOLDS["extreme_drop"], float(data.get("price_change_24h", 0))),
+            (data.get("volume_24h") is not None and float(data.get("volume_24h", 0)) > ALERT_THRESHOLDS["high_volume"], "high_volume", ALERT_THRESHOLDS["high_volume"], float(data.get("volume_24h", 0))),
+            (data.get("high_volatility", False), "high_volatility", ALERT_THRESHOLDS["high_volatility"], data.get("volatility")),
+        ]
+        for active, alert_type, threshold, current in candidates:
+            if active:
+                alerts.append({"crypto_id": crypto_id, "alert_type": alert_type, "threshold_value": threshold, "current_value": current, "triggered_at": data["timestamp"], "message": f"{alert_type} détectée pour {crypto_id}: {current}"})
         for alert in alerts:
-            try:
-                self.producer.send(TOPIC_ALERTS, alert)
-            except Exception as e:
-                logger.warning(f"Échec envoi alerte: {e}")
-
-        if alerts:
-            logger.info(f"🚨 {len(alerts)} alerte(s) émise(s) pour {crypto_id}")
-
+            self.producer.send(TOPIC_ALERTS, key=crypto_id, value=alert)
         return alerts
 
-    def send_to_dlq(self, message, error):
-        dlq_message = {
-            "original_message": message,
-            "error": error,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "topic": TOPIC_INPUT
-        }
-        try:
-            self.producer.send(TOPIC_DLQ, dlq_message)
-            logger.warning(f"⚠️ Message envoyé au DLQ : {error}")
-        except Exception as e:
-            logger.error(f"Échec envoi DLQ: {e}")
+    def send_to_dlq(self, original, reason, message=None):
+        envelope = {"original_message": original, "error_reason": reason, "source_service": "price-processor", "failed_at": datetime.now(timezone.utc).isoformat(), "source_topic": TOPIC_INPUT, "partition": getattr(message, "partition", None), "offset": getattr(message, "offset", None), "replayable": True}
+        self.producer.send(TOPIC_DLQ, value=envelope).get(timeout=10)
+        DLQ_MESSAGES.inc()
+        logger.warning("validation_failed | reason=%s", reason)
 
-    # -------------------
-    # Batch & insertion
-    # -------------------
     def insert_batch(self):
         if not self.batch:
-            return
+            return True
+        prices = [(row["crypto_id"], row.get("symbol"), sanitize_numeric(row["price_usd"]), safe_int(row.get("market_cap")), safe_int(row.get("volume_24h")), sanitize_numeric(row.get("price_change_24h"), 10, 2), parse_ts(row["timestamp"]), row.get("source", "coingecko"), row.get("name")) for row in self.batch]
+        alerts = [(alert["crypto_id"], alert["alert_type"], sanitize_numeric(alert["threshold_value"]), sanitize_numeric(alert["current_value"]), parse_ts(alert["triggered_at"]), alert["message"]) for row in self.batch for alert in row.get("alerts", [])]
         try:
-            with self.db_conn.cursor() as cur:
-                insert_query = """
-                    INSERT INTO crypto_prices
-                      (crypto_id, symbol, price_usd, market_cap, volume_24h,
-                       price_change_24h, "timestamp", source)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (crypto_id, "timestamp") DO UPDATE
-                    SET symbol = EXCLUDED.symbol,
-                        price_usd = EXCLUDED.price_usd,
-                        market_cap = EXCLUDED.market_cap,
-                        volume_24h = EXCLUDED.volume_24h,
-                        price_change_24h = EXCLUDED.price_change_24h,
-                        source = EXCLUDED.source
-                """
-                batch_data = []
-                for item in self.batch:
-                    batch_data.append((
-                        item.get("crypto_id"),
-                        item.get("symbol"),
-                        sanitize_numeric(item.get("price_usd")),                         # NUMERIC(18,8)
-                        safe_int(item.get("market_cap")),                                # BIGINT
-                        safe_int(item.get("volume_24h")),                               # BIGINT
-                        sanitize_numeric(item.get("price_change_24h"), 10, 2),          # NUMERIC(10,2)
-                        parse_ts(item.get("timestamp")),                                # -> datetime
-                        item.get("source", "coingecko")
-                    ))
-                execute_batch(cur, insert_query, batch_data)
+            with self.db_conn.cursor() as cursor:
+                execute_batch(cursor, """
+                    INSERT INTO crypto_prices (crypto_id,symbol,price_usd,market_cap,volume_24h,price_change_24h,timestamp,source,name)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (crypto_id,timestamp) DO UPDATE SET symbol=EXCLUDED.symbol,price_usd=EXCLUDED.price_usd,market_cap=EXCLUDED.market_cap,volume_24h=EXCLUDED.volume_24h,price_change_24h=EXCLUDED.price_change_24h,source=EXCLUDED.source,name=EXCLUDED.name,ingestion_timestamp=NOW()
+                """, prices)
+                if alerts:
+                    execute_batch(cursor, "INSERT INTO price_alerts (crypto_id,alert_type,threshold_value,current_value,triggered_at,message) VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT (crypto_id,alert_type,triggered_at) DO NOTHING", alerts)
+            self.db_conn.commit()
+            inserted = len(self.batch)
+            self.batch.clear()
+            self.last_batch_time = time.monotonic()
+            self.consumer.commit()
+            LAST_SUCCESS.set_to_current_time()
+            logger.info("batch_inserted | count=%d", inserted)
+            return True
+        except psycopg2.Error as exc:
+            ERRORS.inc()
+            self.db_conn.rollback()
+            logger.error("database_write_failed | retained_batch=%d | %s", len(self.batch), exc)
+            return False
 
-                alerts_to_insert = []
-                for item in self.batch:
-                    for alert in (item.get("alerts") or []):
-                        alerts_to_insert.append((
-                            alert.get("crypto_id"),
-                            alert.get("alert_type"),
-                            sanitize_numeric(alert.get("threshold_value")),
-                            sanitize_numeric(alert.get("current_value")),
-                            parse_ts(alert.get("triggered_at")),
-                            alert.get("message")
-                        ))
-                if alerts_to_insert:
-                    alert_query = """
-                        INSERT INTO price_alerts
-                          (crypto_id, alert_type, threshold_value, current_value,
-                           triggered_at, message)
-                        VALUES (%s, %s, %s, %s, %s, %s)
-                    """
-                    execute_batch(cur, alert_query, alerts_to_insert)
-
-                self.db_conn.commit()
-                logger.info(f"💾 Batch de {len(self.batch)} messages insérés en base")
-
-            self.batch = []
-            self.last_batch_time = time.time()
-
-            # ✅ Commit Kafka après succès DB (at-least-once cohérent)
-            try:
-                self.consumer.commit()
-            except Exception as e:
-                logger.warning(f"Commit offset Kafka a échoué (non bloquant): {e}")
-
-        except Exception as e:
-            logger.error(f"❌ Erreur lors de l'insertion batch : {e}")
-            try:
-                self.db_conn.rollback()
-            except Exception:
-                pass
-            # éviter de rejouer indéfiniment si erreur systémique
-            self.batch = []
-            self.last_batch_time = time.time()
-
-    def should_flush_batch(self):
-        return (len(self.batch) >= BATCH_SIZE) or ((time.time() - self.last_batch_time) >= BATCH_TIMEOUT)
-
-    # -------------------
-    # Traitement message
-    # -------------------
     def process_message(self, message):
-        data = message.value
-        is_valid, error = self.validate_message(data)
-        if not is_valid:
-            self.send_to_dlq(data, error)
-            return
-        data = self.enrich_data(data)
-        alerts = self.detect_alerts(data)
-        data["alerts"] = alerts
-        self.batch.append(data)
-        if self.should_flush_batch():
-            self.insert_batch()
+        with PROCESSING_TIME.time():
+            CONSUMED.inc()
+            try:
+                data = json.loads(message.value.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self.send_to_dlq(message.value.hex(), f"JSON invalide: {exc}", message)
+                return
+            valid, reason = validate_message(data)
+            if not valid:
+                self.send_to_dlq(data, reason, message)
+                return
+            enriched = self.enrich_data(data)
+            enriched["alerts"] = self.detect_alerts(enriched)
+            self.batch.append(enriched)
+            if len(self.batch) >= BATCH_SIZE or time.monotonic() - self.last_batch_time >= BATCH_TIMEOUT:
+                self.insert_batch()
 
-    # -------------------
-    # Main
-    # -------------------
     def run(self):
-        self.init_kafka_consumer()
-        self.init_kafka_producer()
+        self.init_kafka()
         self.init_database()
-
-        logger.info("🚀 Price Processor démarré, en attente de messages...")
-
+        logger.info("consumer_started | topic=%s | group=%s", TOPIC_INPUT, CONSUMER_GROUP)
         try:
             for message in self.consumer:
                 self.process_message(message)
-                # (on commit désormais après flush DB dans insert_batch)
-        except KeyboardInterrupt:
-            logger.info("⏹️  Arrêt demandé par l'utilisateur")
-        except Exception as e:
-            logger.error(f"❌ Erreur fatale : {e}")
         finally:
             if self.batch:
                 self.insert_batch()
-            if self.consumer:
-                self.consumer.close()
-            if self.producer:
-                self.producer.close()
-            if self.db_conn:
-                self.db_conn.close()
-            logger.info("👋 Price Processor arrêté proprement")
+            for resource in (self.consumer, self.producer, self.db_conn):
+                if resource:
+                    resource.close()
 
 
 if __name__ == "__main__":
-    processor = CryptoProcessor()
-    processor.run()
+    start_http_server(int(os.getenv("METRICS_PORT", "8001")))
+    CryptoProcessor().run()

@@ -78,7 +78,7 @@ def check_data_availability(**context):
 # ------------------------------
 def load_prices_df(hook: PostgresHook, start: datetime, end: datetime) -> pd.DataFrame:
     sql = """
-        SELECT crypto_id, symbol, price_usd, volume_24h, "timestamp"
+        SELECT crypto_id, symbol, price_usd, volume_24h, price_change_24h, "timestamp"
         FROM crypto_prices
         WHERE "timestamp" >= %(start)s AND "timestamp" < %(end)s
           AND price_usd IS NOT NULL
@@ -90,6 +90,7 @@ def load_prices_df(hook: PostgresHook, start: datetime, end: datetime) -> pd.Dat
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
     df["price_usd"] = pd.to_numeric(df["price_usd"], errors="coerce")
     df["volume_24h"] = pd.to_numeric(df["volume_24h"], errors="coerce").fillna(0)
+    df["price_change_24h"] = pd.to_numeric(df["price_change_24h"], errors="coerce")
     # normalisation id/symbol
     df["crypto_id"] = df["crypto_id"].astype(str).str.lower()
     df["symbol"] = df["symbol"].astype(str).str.upper()
@@ -111,8 +112,11 @@ def compute_daily_statistics(**context):
         avg_price=("price_usd", "mean"),
         min_price=("price_usd", "min"),
         max_price=("price_usd", "max"),
-        total_volume=("volume_24h", "sum"),
+        avg_volume=("volume_24h", "mean"),
+        avg_change_24h=("price_change_24h", "mean"),
+        median_price=("price_usd", "median"),
         volatility=("price_usd", "std"),
+        observation_count=("price_usd", "count"),
     )
     stats["date"] = yday
     stats["avg_price"] = stats["avg_price"].round(8)
@@ -132,14 +136,20 @@ def compute_daily_statistics(**context):
     # Upsert vers daily_crypto_stats
     upsert_sql = """
         INSERT INTO daily_crypto_stats
-            (date, crypto_id, avg_price, min_price, max_price, total_volume, volatility)
-        VALUES (%(date)s, %(crypto_id)s, %(avg_price)s, %(min_price)s, %(max_price)s, %(total_volume)s, %(volatility)s)
+            (date, crypto_id, avg_price, min_price, max_price, avg_volume,
+             avg_change_24h, median_price, volatility, observation_count)
+        VALUES (%(date)s, %(crypto_id)s, %(avg_price)s, %(min_price)s, %(max_price)s,
+                %(avg_volume)s, %(avg_change_24h)s, %(median_price)s, %(volatility)s,
+                %(observation_count)s)
         ON CONFLICT (date, crypto_id) DO UPDATE
         SET avg_price = EXCLUDED.avg_price,
             min_price = EXCLUDED.min_price,
             max_price = EXCLUDED.max_price,
-            total_volume = EXCLUDED.total_volume,
-            volatility = EXCLUDED.volatility;
+            avg_volume = EXCLUDED.avg_volume,
+            avg_change_24h = EXCLUDED.avg_change_24h,
+            median_price = EXCLUDED.median_price,
+            volatility = EXCLUDED.volatility,
+            observation_count = EXCLUDED.observation_count;
     """
     rows = stats.to_dict(orient="records")
     hook.run(upsert_sql, parameters=rows)
@@ -358,7 +368,7 @@ with DAG(
         python_callable=check_data_availability,
         retries=3,
         retry_delay=timedelta(minutes=2),
-        exponential_backoff=True,
+        retry_exponential_backoff=True,
         execution_timeout=timedelta(minutes=30),
     )
 
@@ -367,7 +377,7 @@ with DAG(
         python_callable=compute_daily_statistics,
         retries=3,
         retry_delay=timedelta(minutes=2),
-        exponential_backoff=True,
+        retry_exponential_backoff=True,
         execution_timeout=timedelta(minutes=30),
     )
 
@@ -376,7 +386,7 @@ with DAG(
         python_callable=analyze_market_trends,
         retries=3,
         retry_delay=timedelta(minutes=2),
-        exponential_backoff=True,
+        retry_exponential_backoff=True,
         execution_timeout=timedelta(minutes=30),
     )
 
@@ -385,7 +395,7 @@ with DAG(
         python_callable=generate_market_report,
         retries=3,
         retry_delay=timedelta(minutes=2),
-        exponential_backoff=True,
+        retry_exponential_backoff=True,
         execution_timeout=timedelta(minutes=30),
     )
 

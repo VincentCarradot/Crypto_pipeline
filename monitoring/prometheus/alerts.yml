@@ -1,0 +1,32 @@
+groups:
+  - name: crypto-platform
+    rules:
+      - alert: CryptoDataStale
+        expr: time() - crypto_producer_last_success_unixtime > 300
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Aucune collecte réussie depuis plus de 5 minutes"
+      - alert: ConsumerLagHigh
+        expr: sum(kafka_consumergroup_lag{consumergroup="price-processor-v1"}) > 100
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Le retard du consumer dépasse 100 messages"
+      - alert: KafkaUnavailable
+        expr: up{job="kafka"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Kafka ou son exporter est indisponible"
+      - alert: PostgreSQLUnavailable
+        expr: pg_up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "PostgreSQL est indisponible"
+      - alert: DLQMessagesDetected
+        expr: increase(crypto_consumer_dlq_messages_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "De nouveaux messages ont été envoyés en DLQ"

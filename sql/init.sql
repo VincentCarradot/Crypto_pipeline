@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS crypto_prices (
   market_cap BIGINT,
   volume_24h BIGINT,
   price_change_24h NUMERIC(10, 2),
-  timestamp TIMESTAMP,
+  timestamp TIMESTAMPTZ NOT NULL,
+  ingestion_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   source VARCHAR(50),
   name VARCHAR(100)
 );
@@ -21,14 +22,20 @@ CREATE INDEX IF NOT EXISTS idx_crypto_prices_symbol_ts
 CREATE INDEX IF NOT EXISTS idx_crypto_prices_ts
   ON crypto_prices (timestamp);
 
+ALTER TABLE crypto_prices ADD COLUMN IF NOT EXISTS ingestion_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE TABLE IF NOT EXISTS daily_crypto_stats (
   date DATE,
   crypto_id VARCHAR(50),
   avg_price NUMERIC(18, 8),
   min_price NUMERIC(18, 8),
   max_price NUMERIC(18, 8),
-  total_volume BIGINT,
-  volatility NUMERIC(10, 2),
+  avg_volume NUMERIC(24, 2),
+  avg_change_24h NUMERIC(10, 4),
+  median_price NUMERIC(18, 8),
+  volatility NUMERIC(18, 8),
+  observation_count INTEGER NOT NULL DEFAULT 0 CHECK (observation_count >= 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (date, crypto_id)
 );
 
@@ -36,6 +43,12 @@ CREATE INDEX IF NOT EXISTS idx_daily_stats_crypto
   ON daily_crypto_stats (crypto_id);
 CREATE INDEX IF NOT EXISTS idx_daily_stats_date
   ON daily_crypto_stats (date);
+
+ALTER TABLE daily_crypto_stats ADD COLUMN IF NOT EXISTS avg_volume NUMERIC(24, 2);
+ALTER TABLE daily_crypto_stats ADD COLUMN IF NOT EXISTS avg_change_24h NUMERIC(10, 4);
+ALTER TABLE daily_crypto_stats ADD COLUMN IF NOT EXISTS median_price NUMERIC(18, 8);
+ALTER TABLE daily_crypto_stats ADD COLUMN IF NOT EXISTS observation_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE daily_crypto_stats ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 CREATE TABLE IF NOT EXISTS pipeline_monitoring (
   id SERIAL PRIMARY KEY,
@@ -65,5 +78,7 @@ CREATE TABLE IF NOT EXISTS price_alerts (
 
 CREATE INDEX IF NOT EXISTS idx_price_alerts_crypto_time
   ON price_alerts (crypto_id, triggered_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_price_alerts_event
+  ON price_alerts (crypto_id, alert_type, triggered_at);
 
 COMMIT;

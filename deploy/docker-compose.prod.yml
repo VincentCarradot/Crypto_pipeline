@@ -1,0 +1,7 @@
+services:
+  # Production override: images are immutable GHCR tags selected by IMAGE_TAG.
+  crypto-producer:
+    image: ghcr.io/${GHCR_OWNER:?GHCR_OWNER requis}/crypto-producer:${IMAGE_TAG:-latest}
+
+  price-processor:
+    image: ghcr.io/${GHCR_OWNER:?GHCR_OWNER requis}/crypto-consumer:${IMAGE_TAG:-latest}

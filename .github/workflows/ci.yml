@@ -131,6 +131,8 @@ jobs:
     needs: publish
     if: github.event_name == 'workflow_dispatch' && inputs.deploy
     runs-on: [self-hosted, Windows, X64]
+    env:
+      COMPOSE_PROJECT_NAME: crypto-pipeline
     environment:
       name: production
     permissions:

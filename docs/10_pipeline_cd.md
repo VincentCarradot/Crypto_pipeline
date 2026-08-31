@@ -20,7 +20,9 @@ Le job `deploy-production` est protégé par l'environnement GitHub
 `[self-hosted, Windows, X64]`, qui constitue la machine de déploiement. Le
 runner s'authentifie auprès de GHCR avec `GITHUB_TOKEN`; aucun secret n'est
 versionné. Le propriétaire GitHub est converti en minuscules avant de former
-les références Docker, conformément au format exigé par GHCR.
+les références Docker, conformément au format exigé par GHCR. Le workflow fixe
+également `COMPOSE_PROJECT_NAME=crypto-pipeline` pour mettre à jour la pile
+existante, indépendamment du nom du dossier de travail du runner.
 
 La VM utilise `docker-compose.yaml` avec `docker-compose.prod.yaml` (ou le
 miroir `deploy/docker-compose.prod.yml`). La variable `IMAGE_TAG` sélectionne

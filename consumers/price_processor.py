@@ -14,7 +14,7 @@ from prometheus_client import Counter, Gauge, Histogram, start_http_server
 from psycopg2.extras import execute_batch
 
 from kafka import KafkaConsumer, KafkaProducer
-from kafka.errors import NoBrokersAvailable
+from kafka.errors import KafkaError, NoBrokersAvailable
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s | consumer | %(levelname)s | %(message)s")
 logger = logging.getLogger("price_processor")
@@ -196,14 +196,25 @@ class CryptoProcessor:
             inserted = len(self.batch)
             self.batch.clear()
             self.last_batch_time = time.monotonic()
-            self.consumer.commit()
+            try:
+                self.consumer.commit()
+            except KafkaError as exc:
+                # L'upsert SQL est deja valide. Kafka rejouera au pire le batch,
+                # sans doublon grace a la contrainte (crypto_id, timestamp).
+                logger.warning("offset_commit_deferred | %s", exc)
             LAST_SUCCESS.set_to_current_time()
             logger.info("batch_inserted | count=%d", inserted)
             return True
         except psycopg2.Error as exc:
             ERRORS.inc()
-            self.db_conn.rollback()
+            try:
+                self.db_conn.rollback()
+                self.db_conn.close()
+            except psycopg2.Error:
+                pass
+            self.db_conn = None
             logger.error("database_write_failed | retained_batch=%d | %s", len(self.batch), exc)
+            self.init_database()
             return False
 
     def process_message(self, message):
@@ -229,8 +240,13 @@ class CryptoProcessor:
         self.init_database()
         logger.info("consumer_started | topic=%s | group=%s", TOPIC_INPUT, CONSUMER_GROUP)
         try:
-            for message in self.consumer:
-                self.process_message(message)
+            while True:
+                records = self.consumer.poll(timeout_ms=1000, max_records=BATCH_SIZE)
+                for messages in records.values():
+                    for message in messages:
+                        self.process_message(message)
+                if self.batch and time.monotonic() - self.last_batch_time >= BATCH_TIMEOUT:
+                    self.insert_batch()
         finally:
             if self.batch:
                 self.insert_batch()

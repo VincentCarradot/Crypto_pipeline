@@ -2,7 +2,7 @@ groups:
   - name: crypto-platform
     rules:
       - alert: CryptoDataStale
-        expr: time() - crypto_producer_last_success_unixtime > 300
+        expr: time() - max_over_time(crypto_producer_last_success_unixtime[10m]) > 300 or absent_over_time(crypto_producer_last_success_unixtime[10m])
         for: 2m
         labels: {severity: critical}
         annotations:
@@ -14,7 +14,7 @@ groups:
         annotations:
           summary: "Le retard du consumer dépasse 100 messages"
       - alert: KafkaUnavailable
-        expr: up{job="kafka"} == 0
+        expr: up{job="kafka"} == 0 or kafka_brokers < 1 or absent(kafka_brokers)
         for: 1m
         labels: {severity: critical}
         annotations:

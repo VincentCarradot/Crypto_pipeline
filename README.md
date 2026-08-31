@@ -57,7 +57,15 @@ ruff check producers consumers spark/jobs tests
 pytest -m "not integration"
 ```
 
-GitHub Actions lance compilation, lint, tests unitaires, validation Compose et build des images sur les pushes et pull requests. La stratégie recommandée est `main`, `develop`, `feature/*`, `fix/*`, avec revue avant fusion.
+GitHub Actions lance compilation, lint, couverture, tests unitaires/intégration/qualité, validation Compose et build des images sur les pushes et pull requests. Après succès sur `main` ou un tag `v*`, les images producer/consumer sont publiées dans GHCR avec les tags SHA, `latest` et version. Un lancement manuel approuvé sur l’environnement `production` déploie par SSH puis exécute les healthchecks. La stratégie recommandée est `main`, `develop`, `feature/*`, `fix/*`, avec revue avant fusion.
+
+Pour un déploiement Linux direct avec les images publiées :
+
+```bash
+GHCR_OWNER=vincentcarradot IMAGE_TAG=v1.0.0 bash ./scripts/deploy.sh
+```
+
+La publication GHCR et la release nécessitent un push GitHub ; elles ne sont pas simulées localement.
 
 ## Arborescence
 

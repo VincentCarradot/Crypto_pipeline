@@ -9,8 +9,9 @@ services:
       - "2181:2181"
     networks:
       - crypto_network
+    restart: unless-stopped
     healthcheck:
-      test: ["CMD", "bash", "-lc", "echo ruok | nc localhost 2181 | grep imok"]
+      test: ["CMD", "bash", "-lc", "nc -z localhost 2181"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -19,7 +20,9 @@ services:
     image: confluentinc/cp-kafka:7.6.0
     container_name: kafka
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_healthy
+    restart: unless-stopped
     ports:
       - "9092:9092"
       - "29092:29092"
@@ -195,7 +198,7 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname $${HOSTNAME}"]
       interval: 30s
-      timeout: 10s
+      timeout: 30s
       retries: 5
 
   crypto-producer:
@@ -226,6 +229,7 @@ services:
     build:
       context: .
       dockerfile: consumers/Dockerfile
+    image: cryptowatch/crypto-consumer:latest
     environment:
       KAFKA_BOOTSTRAP: ${KAFKA_BOOTSTRAP:-kafka:29092}
       TOPIC_IN: ${KAFKA_TOPIC:-crypto-prices}

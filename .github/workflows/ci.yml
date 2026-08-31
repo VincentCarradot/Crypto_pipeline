@@ -130,25 +130,54 @@ jobs:
     name: Deploy and validate
     needs: publish
     if: github.event_name == 'workflow_dispatch' && inputs.deploy
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Windows, X64]
     environment:
       name: production
+    permissions:
+      contents: read
+      packages: read
     steps:
-      - name: Deploy through SSH
+      - uses: actions/checkout@v4
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Deploy GHCR images on the self-hosted runner
+        shell: powershell
         env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
           GHCR_OWNER: ${{ github.repository_owner }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
-          install -m 700 -d ~/.ssh
-          printf '%s' "$DEPLOY_SSH_KEY" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
-          ssh "$DEPLOY_USER@$DEPLOY_HOST" bash -s -- "$DEPLOY_PATH" "$GHCR_OWNER" "$IMAGE_TAG" <<'REMOTE'
-          set -euo pipefail
-          cd "$1"
-          GHCR_OWNER="$2" IMAGE_TAG="$3" bash ./scripts/deploy.sh
-          REMOTE
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+          docker compose build airflow-webserver spark-master
+          if ($LASTEXITCODE -ne 0) { throw "Build infrastructure images failed" }
+          docker compose -f docker-compose.yaml -f docker-compose.prod.yaml pull crypto-producer price-processor
+          if ($LASTEXITCODE -ne 0) { throw "GHCR image pull failed" }
+          docker compose -f docker-compose.yaml -f docker-compose.prod.yaml up -d --no-build
+          if ($LASTEXITCODE -ne 0) { throw "Docker Compose deployment failed" }
+      - name: Post-deployment healthcheck
+        shell: powershell
+        env:
+          GHCR_OWNER: ${{ github.repository_owner }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          & .\scripts\healthcheck.ps1 2>&1 | Tee-Object -FilePath deployment-evidence.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Collect failure diagnostics
+        if: failure()
+        shell: powershell
+        run: |
+          docker compose ps --all | Tee-Object -FilePath deployment-failure.txt
+          docker compose logs --tail 100 | Add-Content deployment-failure.txt
+      - name: Preserve deployment evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-evidence-${{ github.sha }}
+          path: |
+            deployment-evidence.txt
+            deployment-failure.txt
+          if-no-files-found: ignore

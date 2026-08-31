@@ -16,9 +16,10 @@ immuable, un tag de version lorsqu'il s'agit d'un release, et `latest` sur
 
 Le job `deploy-production` est protégé par l'environnement GitHub
 `production` et ne s'exécute qu'après une validation manuelle
-(`workflow_dispatch`, entrée `deploy=true`). Il se connecte en SSH à la VM
-avec les secrets `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY` et
-`DEPLOY_PATH`. Aucun secret n'est versionné.
+(`workflow_dispatch`, entrée `deploy=true`). Il cible le runner GitHub
+`[self-hosted, Windows, X64]`, qui constitue la machine de déploiement. Le
+runner s'authentifie auprès de GHCR avec `GITHUB_TOKEN`; aucun secret n'est
+versionné.
 
 La VM utilise `docker-compose.yaml` avec `docker-compose.prod.yaml` (ou le
 miroir `deploy/docker-compose.prod.yml`). La variable `IMAGE_TAG` sélectionne
@@ -26,8 +27,9 @@ explicitement la version à exécuter.
 
 ## Smoke test et rollback
 
-`scripts/healthcheck.sh` attend les conteneurs healthy et vérifie les endpoints
-Airflow, Prometheus et Grafana. Un échec retourne un code non nul. Pour
+`scripts/healthcheck.ps1` attend les conteneurs healthy et vérifie les endpoints
+Airflow, Prometheus et Grafana. Le résultat est conservé comme artefact GitHub
+`deployment-evidence-<SHA>`. Un échec retourne un code non nul. Pour
 restaurer une version connue :
 
 ```bash

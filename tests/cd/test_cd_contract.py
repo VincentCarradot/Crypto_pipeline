@@ -18,8 +18,10 @@ def test_production_deployment_is_gated_and_has_smoke_test():
     text = (ROOT / ".github/workflows/ci.yml").read_text()
     assert "environment:" in text and "production" in text
     assert "inputs.deploy" in text
-    assert "scripts/deploy.sh" in text
+    assert "runs-on: [self-hosted, Windows, X64]" in text
+    assert "scripts\\healthcheck.ps1" in text
     assert (ROOT / "scripts/healthcheck.sh").exists()
+    assert (ROOT / "scripts/healthcheck.ps1").exists()
     assert (ROOT / "scripts/rollback.sh").exists()
 
 

@@ -19,6 +19,7 @@ def test_production_deployment_is_gated_and_has_smoke_test():
     assert "environment:" in text and "production" in text
     assert "inputs.deploy" in text
     assert "runs-on: [self-hosted, Windows, X64]" in text
+    assert "ToLowerInvariant()" in text
     assert "scripts\\healthcheck.ps1" in text
     assert (ROOT / "scripts/healthcheck.sh").exists()
     assert (ROOT / "scripts/healthcheck.ps1").exists()

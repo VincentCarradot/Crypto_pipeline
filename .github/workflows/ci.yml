@@ -144,10 +144,15 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve lowercase GHCR owner
+        shell: powershell
+        env:
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+        run: |
+          "GHCR_OWNER=$($env:REPOSITORY_OWNER.ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Deploy GHCR images on the self-hosted runner
         shell: powershell
         env:
-          GHCR_OWNER: ${{ github.repository_owner }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -161,7 +166,6 @@ jobs:
       - name: Post-deployment healthcheck
         shell: powershell
         env:
-          GHCR_OWNER: ${{ github.repository_owner }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
           & .\scripts\healthcheck.ps1 2>&1 | Tee-Object -FilePath deployment-evidence.txt

@@ -19,7 +19,8 @@ Le job `deploy-production` est protégé par l'environnement GitHub
 (`workflow_dispatch`, entrée `deploy=true`). Il cible le runner GitHub
 `[self-hosted, Windows, X64]`, qui constitue la machine de déploiement. Le
 runner s'authentifie auprès de GHCR avec `GITHUB_TOKEN`; aucun secret n'est
-versionné.
+versionné. Le propriétaire GitHub est converti en minuscules avant de former
+les références Docker, conformément au format exigé par GHCR.
 
 La VM utilise `docker-compose.yaml` avec `docker-compose.prod.yaml` (ou le
 miroir `deploy/docker-compose.prod.yml`). La variable `IMAGE_TAG` sélectionne

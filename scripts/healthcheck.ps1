@@ -17,13 +17,15 @@ $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
 while ((Get-Date) -lt $deadline) {
     $allHealthy = $true
     foreach ($service in $required) {
-        $containerId = (& docker compose @composeFiles ps -q $service).Trim()
+        $containerId = [string](& docker compose @composeFiles ps -q $service)
+        $containerId = $containerId.Trim()
         if (-not $containerId) {
             $allHealthy = $false
             continue
         }
 
-        $status = (& docker inspect --format "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" $containerId).Trim()
+        $status = [string](& docker inspect --format "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}" $containerId)
+        $status = $status.Trim()
         if ($status -notin @("healthy", "running")) {
             $allHealthy = $false
         }

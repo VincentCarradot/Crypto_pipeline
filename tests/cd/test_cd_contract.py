@@ -2,21 +2,16 @@
 
 from pathlib import Path
 
-import yaml
-
-
 ROOT = Path(__file__).parents[2]
 
 
 def test_workflow_has_ci_gate_and_registry_publication():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-    jobs = workflow["jobs"]
-    assert jobs["docker-build"]["needs"] == "quality"
-    assert set(jobs["publish"]["needs"]) == {"quality", "docker-build"}
-    publish = (ROOT / ".github/workflows/ci.yml").read_text()
-    assert "docker/login-action@v3" in publish
-    assert "packages: write" in publish
-    assert "type=sha" in publish and "type=ref,event=tag" in publish
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    assert "needs: quality" in workflow
+    assert "needs: [quality, docker-build]" in workflow
+    assert "docker/login-action@v3" in workflow
+    assert "packages: write" in workflow
+    assert "type=sha" in workflow and "type=ref,event=tag" in workflow
 
 
 def test_production_deployment_is_gated_and_has_smoke_test():

@@ -86,8 +86,8 @@ services:
 
   airflow-init:
     build:
-      context: ./airflow
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: airflow/Dockerfile
     image: cryptowatch/airflow:2.9.3
     container_name: airflow-init
     depends_on:
@@ -96,12 +96,11 @@ services:
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres:5432/${POSTGRES_DB:-cryptowatch_db}
-      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-please_set_a_real_fernet_key}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
     networks:
       - crypto_network
     volumes:
-      - airflow_dags:/opt/airflow/dags
       - airflow_logs:/opt/airflow/logs
       - airflow_plugins:/opt/airflow/plugins
       - airflow_reports:/opt/airflow/reports
@@ -120,8 +119,8 @@ services:
 
   airflow-webserver:
     build:
-      context: ./airflow
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: airflow/Dockerfile
     image: cryptowatch/airflow:2.9.3
     container_name: airflow-webserver
     depends_on:
@@ -134,11 +133,13 @@ services:
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres:5432/${POSTGRES_DB:-cryptowatch_db}
-      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-please_set_a_real_fernet_key}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
       AIRFLOW__WEBSERVER__WEB_SERVER_PORT: "8080"
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+      AIRFLOW__WEBSERVER__WEB_SERVER_WORKER_TIMEOUT: "180"
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW_CONN_POSTGRES_DEFAULT: postgresql://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres:5432/${POSTGRES_DB:-cryptowatch_db}
-      AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077
+      AIRFLOW_CONN_SPARK_DEFAULT: '{"conn_type":"spark","host":"spark://spark-master","port":7077}'
       POSTGRES_USER: ${POSTGRES_USER:-airflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
       POSTGRES_DB: ${POSTGRES_DB:-cryptowatch_db}
@@ -150,11 +151,9 @@ services:
     networks:
       - crypto_network
     volumes:
-      - ./airflow/dags:/opt/airflow/dags
       - ./airflow/reports:/opt/airflow/reports
       - airflow_logs:/opt/airflow/logs
       - airflow_plugins:/opt/airflow/plugins
-      - ./spark/jobs:/opt/spark/jobs:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8080/health || exit 1"]
       interval: 15s
@@ -163,8 +162,8 @@ services:
 
   airflow-scheduler:
     build:
-      context: ./airflow
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: airflow/Dockerfile
     image: cryptowatch/airflow:2.9.3
     container_name: airflow-scheduler
     depends_on:
@@ -177,10 +176,10 @@ services:
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres:5432/${POSTGRES_DB:-cryptowatch_db}
-      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-please_set_a_real_fernet_key}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW_CONN_POSTGRES_DEFAULT: postgresql://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:-airflow}@postgres:5432/${POSTGRES_DB:-cryptowatch_db}
-      AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077
+      AIRFLOW_CONN_SPARK_DEFAULT: '{"conn_type":"spark","host":"spark://spark-master","port":7077}'
       POSTGRES_USER: ${POSTGRES_USER:-airflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-airflow}
       POSTGRES_DB: ${POSTGRES_DB:-cryptowatch_db}
@@ -190,11 +189,9 @@ services:
     networks:
       - crypto_network
     volumes:
-      - ./airflow/dags:/opt/airflow/dags
       - ./airflow/reports:/opt/airflow/reports
       - airflow_logs:/opt/airflow/logs
       - airflow_plugins:/opt/airflow/plugins
-      - ./spark/jobs:/opt/spark/jobs:ro
     healthcheck:
       test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname $${HOSTNAME}"]
       interval: 30s
@@ -364,7 +361,6 @@ services:
 
 volumes:
   pg_data:
-  airflow_dags:
   airflow_logs:
   airflow_plugins:
   airflow_reports:

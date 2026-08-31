@@ -11,5 +11,8 @@ USER airflow
 
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 
-COPY requirements.txt /requirements.txt
+COPY airflow/requirements.txt /requirements.txt
 RUN pip install --no-cache-dir -r /requirements.txt
+
+COPY --chown=airflow:root airflow/dags /opt/airflow/dags
+COPY --chown=airflow:root spark/jobs /opt/spark/jobs

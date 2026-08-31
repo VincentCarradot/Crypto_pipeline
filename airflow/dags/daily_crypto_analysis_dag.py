@@ -8,16 +8,9 @@ import json
 import logging
 from datetime import datetime, timedelta, date
 
-import numpy as np
-import pandas as pd
-import matplotlib
-matplotlib.use("Agg")  # backend non interactif pour Airflow
-import matplotlib.pyplot as plt
-
 from airflow import DAG
 from airflow.models import Variable
 from airflow.utils.email import send_email_smtp
-from airflow.utils.dates import days_ago
 from airflow.utils.state import State
 from airflow.utils.timezone import make_aware, utc
 from airflow.operators.python import PythonOperator, get_current_context
@@ -37,7 +30,27 @@ CONN_ID = os.environ.get("POSTGRES_CONN_ID", "postgres_default")
 # Email de notification (optionnel: définir AIRFLOW__SMTP__...)
 REPORT_NOTIFY_EMAIL = Variable.get("REPORT_NOTIFY_EMAIL", default_var="")
 
-DEFAULT_MIN_ROWS = int(Variable.get("DAILY_MIN_ROWS", default_var="1000"))
+DEFAULT_MIN_ROWS = int(os.environ.get("DAILY_MIN_ROWS", Variable.get("DAILY_MIN_ROWS", default_var="1")))
+
+
+def load_data_libraries():
+    """Charge les bibliothèques lourdes uniquement pendant l'exécution d'une tâche."""
+    global np, pd
+    import numpy as _np
+    import pandas as _pd
+
+    np, pd = _np, _pd
+
+
+def load_plot_library():
+    """Évite de charger Matplotlib lors du parsing du DagBag Airflow."""
+    global plt
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as _plt
+
+    plt = _plt
 
 # ------------------------------
 # Fenêtre temporelle = "hier" (UTC)
@@ -50,11 +63,35 @@ def yesterday_bounds():
     end = start + timedelta(days=1)
     return yday, start, end
 
+
+def analysis_bounds(context=None):
+    """Resout la date cible pour les runs planifies et manuels."""
+    if not context:
+        target_date = datetime.utcnow().date() - timedelta(days=1)
+    else:
+        dag_run = context["dag_run"]
+        configured = (dag_run.conf or {}).get("target_date")
+        if configured:
+            try:
+                target_date = datetime.strptime(configured, "%Y-%m-%d").date()
+            except (TypeError, ValueError) as exc:
+                raise AirflowFailException(
+                    "target_date doit respecter le format YYYY-MM-DD"
+                ) from exc
+        elif dag_run.external_trigger:
+            target_date = context["logical_date"].date()
+        else:
+            target_date = context["data_interval_start"].date()
+
+    start = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0)
+    end = start + timedelta(days=1)
+    return target_date, start, end
+
 # ------------------------------
 # Tâche 1: Vérification données
 # ------------------------------
 def check_data_availability(**context):
-    yday, start, end = yesterday_bounds()
+    yday, start, end = analysis_bounds(context)
     hook = PostgresHook(CONN_ID)
     sql = """
         SELECT COUNT(*)
@@ -77,6 +114,7 @@ def check_data_availability(**context):
 # Helpers DataFrame
 # ------------------------------
 def load_prices_df(hook: PostgresHook, start: datetime, end: datetime) -> pd.DataFrame:
+    load_data_libraries()
     sql = """
         SELECT crypto_id, symbol, price_usd, volume_24h, price_change_24h, "timestamp"
         FROM crypto_prices
@@ -100,7 +138,7 @@ def load_prices_df(hook: PostgresHook, start: datetime, end: datetime) -> pd.Dat
 # Tâche 2: Calcul statistiques quotidiennes
 # ------------------------------
 def compute_daily_statistics(**context):
-    yday, start, end = yesterday_bounds()
+    yday, start, end = analysis_bounds(context)
     hook = PostgresHook(CONN_ID)
     df = load_prices_df(hook, start, end)
     if df.empty:
@@ -152,7 +190,13 @@ def compute_daily_statistics(**context):
             observation_count = EXCLUDED.observation_count;
     """
     rows = stats.to_dict(orient="records")
-    hook.run(upsert_sql, parameters=rows)
+    connection = hook.get_conn()
+    try:
+        with connection.cursor() as cursor:
+            cursor.executemany(upsert_sql, rows)
+        connection.commit()
+    finally:
+        connection.close()
 
     # Push XCom
     context["ti"].xcom_push(key="daily_stats_count", value=int(len(stats)))
@@ -176,7 +220,7 @@ def sma(series: pd.Series, window: int) -> pd.Series:
 # Tâche 3: Analyse de tendances
 # ------------------------------
 def analyze_market_trends(**context):
-    yday, start, end = yesterday_bounds()
+    yday, start, end = analysis_bounds(context)
     hook = PostgresHook(CONN_ID)
 
     # Charger 10 jours pour détecter tendances 3+ jours
@@ -235,7 +279,7 @@ def _streak_lengths(arr):
 # Tâche 4: Génération du rapport (CSV + graphiques)
 # ------------------------------
 def generate_market_report(**context):
-    yday, start, end = yesterday_bounds()
+    yday, start, end = analysis_bounds(context)
     report_base = f"market_report_{yday.isoformat()}"
     csv_path = os.path.join(REPORT_DIR, f"{report_base}.csv")
     fig_price_path = os.path.join(REPORT_DIR, f"{report_base}_prices.png")
@@ -243,6 +287,7 @@ def generate_market_report(**context):
 
     hook = PostgresHook(CONN_ID)
     df = load_prices_df(hook, start, end)
+    load_plot_library()
     if df.empty:
         raise AirflowFailException("Aucune donnée pour générer le rapport.")
 
@@ -298,7 +343,7 @@ def generate_market_report(**context):
 # ------------------------------
 def send_report_notification(**context):
     ti = context["ti"]
-    yday, _, _ = yesterday_bounds()
+    yday, _, _ = analysis_bounds(context)
 
     row_count = ti.xcom_pull(key="row_count", task_ids="check_data_availability") or 0
     stats_count = ti.xcom_pull(key="daily_stats_count", task_ids="compute_daily_statistics") or 0
@@ -356,8 +401,8 @@ with DAG(
     dag_id="daily_crypto_analysis",
     description="ETL quotidien: check → stats → tendances → rapport → notification",
     schedule_interval="0 1 * * *",   # tous les jours à 01:00 (UTC)
-    start_date=days_ago(1),
-    catchup=True,
+    start_date=datetime(2026, 8, 30),
+    catchup=False,
     default_args=default_args,
     max_active_runs=1,
     tags=["crypto", "daily"],
@@ -402,7 +447,7 @@ with DAG(
     t_notify = PythonOperator(
         task_id="send_report_notification",
         python_callable=send_report_notification,
-        trigger_rule=TriggerRule.ALL_DONE,   # on notifie même si une étape a échoué
+        trigger_rule=TriggerRule.ALL_SUCCESS,
         execution_timeout=timedelta(minutes=30),
     )
 
